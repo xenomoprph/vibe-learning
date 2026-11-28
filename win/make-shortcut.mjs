@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { IS_WIN, findBrowser } from '../platform.mjs';
@@ -158,6 +159,22 @@ function pngToIco(png) {
 }
 
 // ---------- 快捷方式 ----------
+// Windows 是按「路径」缓存图标缩略图的：同一个 icon.ico 内容换了，桌面还可能显示旧的
+// （踩过：改了图标，桌面一直是上一版的错误图）。所以给快捷方式用一份文件名带内容指纹的副本——
+// 内容一变，路径就变，缓存自然失效，不用去删系统图标缓存。
+function iconForLink(icoPath) {
+  const hash = crypto.createHash('sha1').update(fs.readFileSync(icoPath)).digest('hex').slice(0, 8);
+  const out = path.join(HERE, 'icon-' + hash + '.ico');
+  if (!fs.existsSync(out)) fs.copyFileSync(icoPath, out);
+  for (const f of fs.readdirSync(HERE)) {
+    if (!/^icon-[0-9a-f]{8}.ico$/.test(f)) continue;
+    const p = path.join(HERE, f);
+    if (p === out) continue;
+    try { fs.rmSync(p, { force: true }); } catch { /* 被占用也无所谓 */ }
+  }
+  return out;
+}
+
 // 用 PowerShell 的 WScript.Shell 建 .lnk（Windows 没有别的正规办法）。
 // 桌面路径让 PowerShell 自己问系统要，这样 OneDrive 把桌面挪走了也不会放错地方。
 async function makeShortcuts() {
@@ -165,7 +182,7 @@ async function makeShortcuts() {
     NODE: process.execPath,
     SERVE: path.join(REPO, 'serve.mjs'),
     DIR: REPO,
-    ICON: fs.existsSync(ICO) ? ICO : process.execPath,
+    ICON: fs.existsSync(ICO) ? iconForLink(ICO) : process.execPath,
     NAME,
   };
   const ps = `

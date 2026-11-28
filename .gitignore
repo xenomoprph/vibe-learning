@@ -6,3 +6,5 @@ node_modules/
 local/
 # 本地配置（数据目录在 ~/.vibe-learning，这里防手滑）
 settings.json
+# 快捷方式用的图标副本（文件名带内容指纹，生成物）
+win/icon-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].ico
