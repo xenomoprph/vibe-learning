@@ -9,8 +9,9 @@
 // 免得每次双击都闪一个黑框；serve.mjs 自己马上就会退出，服务在后台跑。
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import os from 'node:os';
+import { execFileSync, spawn } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { IS_WIN, findBrowser } from '../platform.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -46,15 +47,13 @@ async function makeIco() {
     return '';
   }
   const png = path.join(HERE, '.icon-256.png');
-  // 用浏览器把 SVG 打开截一张 256×256 的透明 PNG；窗口大小就是图的大小
+  // 两道坑叠在一起，所以这里既不用 --screenshot，也不直接打开 .svg：
+  // ① .svg 只有 viewBox（1024），浏览器按自己的尺寸渲染，256 的窗口只截到左上角一块 ⇒ 图标成半截；
+  // ② 命令行 `--screenshot` 在受限环境里会被拦（连 about:blank 都截不出来），不给任何报错。
+  // 所以：把 SVG 内联进一个固定 256 的页面，再用浏览器的调试协议截图（和页面测试脚本同一条路，稳）。
+  const svgText = fs.readFileSync(SVG, 'utf8');
   try {
-    execFileSync(browser, [
-      '--headless=new', '--disable-gpu', '--hide-scrollbars',
-      '--default-background-color=00000000',
-      '--window-size=256,256',
-      `--screenshot=${png}`,
-      'file:///' + SVG.replace(/\\/g, '/'),
-    ], { stdio: 'ignore', timeout: 60000, windowsHide: true });
+    await shotByCdp(browser, svgText, 256, png);
   } catch (e) {
     console.warn('图标没能生成（截图失败）：' + e.message);
     return '';
@@ -65,6 +64,79 @@ async function makeIco() {
   if (data.length < 100) { console.warn('图标没能生成：截出来是空的。'); return ''; }
   fs.writeFileSync(ICO, pngToIco(data));
   return ICO;
+}
+
+// 把 SVG 画成 PNG：让浏览器用 canvas 自己画，再把像素取回来。
+// 三轮踩坑记录（免得以后又绕回去）：
+// ① 命令行 --screenshot 在受限环境里被静默拦掉（连 about:blank 都截不出来）；
+// ② 直接打开 .svg 截图只截到左上角（它只有 viewBox，没有 width/height）；
+// ③ 换成调试协议的 Page.captureScreenshot，页面里只要含 SVG 就卡住超时；而同一套办法截普通网页是好的。
+// 所以这条路只依赖 Runtime.evaluate（一直可靠）：页面里 new Image + canvas.drawImage + toDataURL。
+async function shotByCdp(browser, svgText, size, outPng) {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const port = 9300 + Math.floor(Math.random() * 600);
+  const prof = path.join(os.tmpdir(), 'vl-icon-' + Date.now());
+  const child = spawn(browser, [
+    '--headless=new', '--disable-gpu',
+    `--window-size=${size},${size}`,
+    `--remote-debugging-port=${port}`,
+    '--user-data-dir=' + prof,
+    'about:blank',
+  ], { stdio: 'ignore', windowsHide: true });
+  let ws;
+  try {
+    let wsUrl = '';
+    for (let i = 0; i < 60 && !wsUrl; i++) {
+      await sleep(200);
+      try {
+        const list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+        const page = list.find((x) => x.type === 'page');
+        if (page && page.webSocketDebuggerUrl) wsUrl = page.webSocketDebuggerUrl;
+      } catch { /* 还没起来 */ }
+    }
+    if (!wsUrl) throw new Error('浏览器没起来');
+    ws = new WebSocket(wsUrl);
+    await new Promise((res, rej) => {
+      ws.addEventListener('open', res, { once: true });
+      ws.addEventListener('error', () => rej(new Error('连不上浏览器')), { once: true });
+    });
+    let seq = 0;
+    const rpc = (method, params = {}) => new Promise((res, rej) => {
+      const id = ++seq;
+      const timer = setTimeout(() => rej(new Error(method + ' 超时')), 25000);
+      const on = (e) => {
+        let m;
+        try { m = JSON.parse(e.data); } catch { return; }
+        if (m.id !== id) return;
+        clearTimeout(timer);
+        ws.removeEventListener('message', on);
+        if (m.error) rej(new Error(m.error.message)); else res(m.result);
+      };
+      ws.addEventListener('message', on);
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+    await rpc('Runtime.enable');
+    // 给 SVG 补上明确的宽高，否则它只有 viewBox 时按默认比例算，画出来会变形
+    const sized = svgText.replace('<svg ', '<svg width="' + size + '" height="' + size + '" ');
+    const dataUrl = 'data:image/svg+xml;base64,' + Buffer.from(sized, 'utf8').toString('base64');
+    const expr = '(async () => {' +
+      ' const img = new Image();' +
+      ' img.src = ' + JSON.stringify(dataUrl) + ';' +
+      ' await img.decode();' +
+      ' const c = document.createElement("canvas"); c.width = ' + size + '; c.height = ' + size + ';' +
+      ' c.getContext("2d").drawImage(img, 0, 0, ' + size + ', ' + size + ');' +
+      ' return c.toDataURL("image/png");' +
+      '})()';
+    const r = await rpc('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true });
+    const out = r && r.result && r.result.value;
+    if (!out || typeof out !== 'string' || !out.startsWith('data:image/png;base64,')) throw new Error('没画出图片');
+    fs.writeFileSync(outPng, Buffer.from(out.split(',')[1], 'base64'));
+  } finally {
+    try { if (ws) ws.close(); } catch { /* 已经断了 */ }
+    try { child.kill(); } catch { /* 已经退了 */ }
+    await sleep(300);
+    try { fs.rmSync(prof, { recursive: true, force: true }); } catch { /* 还被占着 */ }
+  }
 }
 
 // 一张 256×256 的 PNG 装进 .ico 的容器里。.ico 允许这样放，Windows 10 认。
