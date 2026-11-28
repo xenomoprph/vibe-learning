@@ -56,15 +56,15 @@
 
 ## 安装
 
-Windows 和 Mac 都行。先装好并登录 [Claude Code](https://claude.com/claude-code)。
-
-**Windows（推荐）**：把仓库下载下来，在这个文件夹里打开 PowerShell，运行：
+**Windows（推荐）**：先装好并登录 WorkBuddy；把仓库下载下来，在这个文件夹里打开 PowerShell，运行：
 
 ```powershell
 .\install.ps1
 ```
 
 它会把程序放到 `%USERPROFILE%\.workbuddy\skills\vibe-learning\`（同时是 WorkBuddy 的一个 skill，以后在 WorkBuddy 里说「打开 Vibe Learning」就能用），在桌面和开始菜单放「Vibe Learning」快捷方式，再打开首页。
+
+> 没装 WorkBuddy 也能装，只是回答会退回本机 [Claude Code](https://claude.com/claude-code)（那个要先装好并登录）。
 
 **Windows 也可以**：把下面这句话发给 WorkBuddy 或 Claude Code，让它替你装：
 
