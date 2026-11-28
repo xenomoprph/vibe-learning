@@ -2,7 +2,12 @@
 
 想学什么，写一句话。AI 回答你的时候，会一边讲一边把背后的道理画成一张图：有哪几样东西、它们怎么连、背后是哪条规律。看懂了图，你就能自己往下推。
 
-它在你自己的电脑上运行（Windows 和 Mac 都行），用你自己的 WorkBuddy 账号和积分，或者你自己的 Claude Code。
+**这个仓库是 [Tasihi89/vibe-learning](https://github.com/Tasihi89/vibe-learning) 的 Windows + WorkBuddy 分支**，在这里做了两件事：
+
+1. **把 Windows 支持补齐**——图标、桌面与开始菜单快捷方式、安装脚本。上游只支持 Mac。
+2. **把模型接到 WorkBuddy 自带的 `codebuddy` 命令行上**——花你自己的平台账号和积分，**不需要 API key，也不用守着对话**，回答完就走。
+
+没有 WorkBuddy 也能用：走 MCP 通道配一个 Agent 对话待命，或者退回本机 Claude Code。区别和能力矩阵见下面「这是 WorkBuddy 的特化版本」。
 
 ![首页：写一句想学的](docs/images/home.png)
 
