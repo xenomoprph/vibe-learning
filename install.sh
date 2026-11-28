@@ -26,7 +26,7 @@ main() {
   step() { printf '\n▶ %s\n' "$*"; }
   fail() { printf '\n✗ 没装好：%s\n' "$*" >&2; exit 1; }
 
-  [ "$(uname -s)" = "Darwin" ] || fail "Vibe Learning 目前只支持 Mac。"
+  [ "$(uname -s)" = "Darwin" ] || fail "这个脚本是给 Mac 用的。Windows 上在这个文件夹里运行 PowerShell：.\\install.ps1"
 
   # ---------- 1. Claude Code ----------
   step "检查 Claude Code"

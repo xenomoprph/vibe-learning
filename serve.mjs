@@ -14,9 +14,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import readline from 'node:readline';
-import { spawn, execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { HERE, SLUG, embed, renderTopic, codeRev, listTopics, listModels } from './render.mjs';
+import { resolveClaude, resolveCodebuddy, openUrl, spawnBackground, killPid } from './platform.mjs';
+import { platformToken } from './auth.mjs';
+import { listChatModels, isKnownModel } from './models.mjs';
 
 // 数据目录和端口：环境变量 VIBE_LEARNING_HOME、VIBE_LEARNING_PORT 可以换（VISUAL_LEARNING_* 是旧名字，也认）
 const ROOT = process.env.VIBE_LEARNING_HOME || process.env.VISUAL_LEARNING_HOME || path.join(os.homedir(), '.vibe-learning');
@@ -72,8 +75,7 @@ async function open(slug) {
   }
   if (!st) {
     fs.mkdirSync(ROOT, { recursive: true });
-    const log = fs.openSync(LOG_FILE, 'a');
-    spawn(process.execPath, [SELF, 'run'], { detached: true, stdio: ['ignore', log, log] }).unref();
+    spawnBackground(SELF, ['run'], { log: LOG_FILE });
     for (let i = 0; i < 50 && !st; i++) {
       await sleep(100);
       st = await status();
@@ -84,7 +86,7 @@ async function open(slug) {
     }
   }
   const url = BASE + '/' + (slug ? slug + '/' : '');
-  execFile(process.platform === 'darwin' ? 'open' : 'xdg-open', [url], () => {});
+  openUrl(url);
   console.log(`Vibe Learning：${url}`);
 }
 
@@ -94,7 +96,7 @@ async function stop(quiet) {
     if (!quiet) console.log('服务没在运行。');
     return;
   }
-  try { process.kill(st.pid); } catch { /* 已经退出 */ }
+  try { killPid(st.pid); } catch { /* 已经退出 */ }
   for (let i = 0; i < 30 && (await status()); i++) await sleep(100);
   if (!quiet) console.log('服务已关闭。');
 }
@@ -141,6 +143,17 @@ async function handle(req, res) {
     if (req.method === 'GET' && parts[1] === 'home') return json(res, 200, homeData());
     if (req.method === 'POST' && parts[1] === 'new') return newTopic(req, res);
     if (req.method === 'DELETE' && parts[1] === 'project') return deleteTopic(res, url.searchParams.get('slug'));
+    // 有哪些模型可选、各自多贵；换模型就写进数据目录的 settings.json，下次提问生效
+    if (req.method === 'GET' && parts[1] === 'models') return json(res, 200, { models: listChatModels(), current: modelName() });
+    if (req.method === 'PUT' && parts[1] === 'model') {
+      const body = await readBody(req, res);
+      if (body === undefined) return;
+      const id = typeof body?.model === 'string' ? body.model.trim() : '';
+      if (!id) return json(res, 400, { error: 'model' });
+      const next = Object.assign({}, settings(), { model: id.slice(0, 120) });
+      writeJson(path.join(ROOT, 'settings.json'), next);
+      return json(res, 200, { ok: true, model: next.model, known: isKnownModel(next.model) });
+    }
     return json(res, 404, { error: 'not_found' });
   }
 
@@ -152,7 +165,7 @@ async function handle(req, res) {
       res.writeHead(302, { Location: '/' + slug + '/' + url.search });
       return res.end();
     }
-    return html(res, renderTopic(dir));
+    return html(res, renderTopic(dir, { cloud: cloudConfig(), topicSpec: topicSpec(), bridge: { port: bridgePort() } }));
   }
   // 课程项目：截图在项目的 media/ 里；视频是 topic.json 里 course.video 写的那一个文件
   if (req.method === 'GET' && parts[1] === 'media' && parts.length === 3) return sendMedia(req, res, dir, parts[2]);
@@ -166,6 +179,27 @@ async function handle(req, res) {
       return json(res, 200, rev(dir));
     case 'GET topic':
       return json(res, 200, { topic: readJson(path.join(dir, 'topic.json')) });
+    // 页面自己开完题，把标题、底稿、能接着问的几个问题写回来。
+    // 只收这几样，slug / createdAt 这些不给页面改；preparing 传 false 表示开完了
+    case 'PUT topic': {
+      const topic = readJson(path.join(dir, 'topic.json'));
+      if (!topic) return json(res, 404, { error: 'not_found' });
+      const body = await readBody(req, res);
+      if (body === undefined) return;
+      const s = (v, n) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, n) : '');
+      if (s(body.title, 40)) topic.title = s(body.title, 40);
+      if (s(body.scope, 300)) topic.scope = s(body.scope, 300);
+      if (s(body.brief, 12000)) topic.brief = s(body.brief, 12000);
+      if (Array.isArray(body.starters)) topic.starters = body.starters.map((x) => s(x, 200)).filter(Boolean).slice(0, 4);
+      if (Array.isArray(body.sources)) {
+        topic.sources = body.sources
+          .map((x) => ({ ...(s(x?.url, 500) ? { url: s(x.url, 500) } : {}), ...(s(x?.path, 500) ? { path: s(x.path, 500) } : {}), note: s(x?.note, 300) }))
+          .filter((x) => x.url || x.path).slice(0, 8);
+      }
+      if (body.preparing === false) delete topic.preparing;
+      writeJson(path.join(dir, 'topic.json'), topic);
+      return json(res, 200, { ok: true });
+    }
     case 'GET doc': {
       const f = docFile(data, p.get('path'));
       return f ? json(res, 200, { data: readJson(f) }) : json(res, 400, { error: 'path' });
@@ -205,6 +239,8 @@ async function handle(req, res) {
     }
     case 'POST ask':
       return ask(req, res, dir);
+    case 'POST label':
+      return makeLabel(req, res, dir);
     case 'GET files':
       return json(res, 200, { files: listFiles(dir) });
     case 'GET file': {
@@ -241,6 +277,8 @@ async function newTopic(req, res) {
     schema: 2,
     slug,
     title: plain.length > 24 ? plain.slice(0, 24) + '…' : plain,
+    // 他在首页写的原话：标题会截断，开题要的是整句
+    ask: q,
     scope: '',
     learner: learner(),
     sources: [],
@@ -251,7 +289,9 @@ async function newTopic(req, res) {
   };
   writeJson(path.join(dir, 'topic.json'), topic);
   fs.mkdirSync(path.join(dir, 'files'), { recursive: true });
-  prepareTopic(dir, q).catch((e) => console.error(new Date().toISOString(), '开题', slug, e));
+  // 配了 WorkBuddy 云服务：页面自己开题（模型在浏览器里直接调平台）
+  // 没配：还是老办法，服务端起 claude 开题
+  if (!cloudConfig()) prepareTopic(dir, q).catch((e) => console.error(new Date().toISOString(), '开题', slug, e));
   return json(res, 200, { slug });
 }
 
@@ -436,6 +476,50 @@ function rev(dir) {
 }
 
 // ---------- 提问：交给本机的 AI，一行一行流回页面 ----------
+// ---------- 话题标签 ----------
+// 给一轮问答起一个「像章节名」的短标签。学习者的提问往往很口语、带一堆铺垫，
+// 拿来当地图上的节点和目录里的条目太啰嗦，所以要一个凝练的说法。
+// 单独一次极短调用：不碰回答那套 JSON 格式（那套很脆，多一个字段就容易丢图），失败了页面就当没有标签。
+const LABEL_SYS = '你只做一件事：给一轮问答起一个短标签。只输出标签本身。';
+function labelPrompt(q, answer) {
+  return [
+    '给下面这轮问答起一个话题标签，作用像书里的章节名，以后翻回来能一眼认出讲了什么。',
+    '规矩：',
+    '- 6 到 14 个字。短的就短着写，不要为了凑字数加废话',
+    '- 名词短语，不要完整的句子；不要问号',
+    '- 不要「请问」「我想知道」「关于……的问题」这类套话',
+    '- 抓住他真正在问的那件事，别只写「学习方法」「中医知识」这种放哪儿都成立的泛词',
+    '- 只输出标签本身：不要引号、书名号、编号、解释',
+    '',
+    '【他的提问】',
+    q,
+    '',
+    answer ? '【回答的开头（只用来判断他到底在问什么）】\n' + answer : '',
+  ].filter(Boolean).join('\n');
+}
+// 模型偶尔不守规矩：带引号、写「标签：」、一口气给几行。这里收拾干净
+function tidyLabel(t) {
+  let s = String(t || '').split('\n').map((x) => x.trim()).filter(Boolean)[0] || '';
+  s = s.replace(/^(标签|话题|标题)\s*[:：]\s*/, '');
+  s = s.replace(/^[「『“"'【\[（(]+/, '').replace(/[」』”"'】\]）)。，、；：!?？]+$/, '');
+  s = s.replace(/\s+/g, ' ').trim();
+  return s.length > 14 ? s.slice(0, 14) : s;
+}
+async function makeLabel(req, res, dir) {
+  const body = await readBody(req, res);
+  if (body === undefined) return;
+  const q = typeof body?.q === 'string' ? body.q.slice(0, 1500) : '';
+  const answer = typeof body?.answer === 'string' ? body.answer.slice(0, 1200) : '';
+  if (!q.trim()) return json(res, 400, { error: 'q' });
+  const run = runAgent({ prompt: labelPrompt(q, answer), cwd: dir, tools: 'none', effort: 'low' });
+  // 标签是锦上添花，不能挂太久：45 秒还没出来就当没有
+  const timer = setTimeout(() => run.kill(), 45000);
+  const r = await run.done;
+  clearTimeout(timer);
+  if (r.error) return json(res, 200, { label: '', error: r.error });
+  return json(res, 200, { label: tidyLabel(r.text) });
+}
+
 async function ask(req, res, dir) {
   const body = await readBody(req, res);
   if (body === undefined) return;
@@ -466,8 +550,12 @@ async function ask(req, res, dir) {
 // 读：默认只读得到这个项目的文件夹（工作目录）和 sources 里写的路径（--add-dir）；settings.json 里 readAnywhere 为 true 时整台电脑都能读
 // 返回 { done: Promise<{ text, model } 或 { error, message, text }>, kill }
 const SYSTEM = '你在学习者自己电脑上的学习页面里当导师。回答格式、规则和材料都在用户消息里，严格照着做。';
-// 只有一档：Opus，思考力度 high。xhigh 一个回答常要一到四分钟；medium 和 low 快不了多少，还常把 JSON 写坏，页面就丢字丢图
-const CLAUDE_MODEL = 'opus';
+// 默认只有一档：Opus，思考力度 high。xhigh 一个回答常要一到四分钟；medium 和 low 快不了多少，还常把 JSON 写坏，页面就丢字丢图。
+// 数据目录 settings.json 里写了 model 就用那个：Claude Code 接的不是 Anthropic 官方端点（比如换成别的兼容服务）时，
+// 模型名得跟着换，否则那边不认识 opus。
+const DEFAULT_MODEL = 'opus';
+// 走 WorkBuddy 的 codebuddy 命令行时，模型名用平台那套（跟平台模型目录一致，能花平台积分）
+const PLATFORM_MODEL = process.env.VIBE_LEARNING_PLATFORM_MODEL || 'deepseek-v4-pro';
 const CLAUDE_EFFORT = 'high';
 // 每种是 [能用的工具, 不用问就允许的]；没列进第二项的，--permission-mode dontAsk 下一律拒绝。
 // 工作目录和 --add-dir 的目录里本来就能读、能搜，不用列；写文件归 Edit(…) 管（也管 Write）
@@ -481,6 +569,36 @@ const NARROW = '\n\n这台电脑上，你只读得到这个学习项目的文件
 function settings() {
   const s = readJson(path.join(ROOT, 'settings.json'));
   return s && typeof s === 'object' ? s : {};
+}
+// 用哪个模型：settings.json 的 model，没写就按通道给默认值
+function modelName() {
+  const m = settings().model;
+  if (typeof m === 'string' && m.trim()) return m.trim();
+  // 走 codebuddy（平台）时模型名要平台认识；走本机 claude 时是 opus
+  return resolveCodebuddy() ? PLATFORM_MODEL : DEFAULT_MODEL;
+}
+
+// WorkBuddy 云服务的公开配置：页面拿它直接调平台上的模型（见 settings.json 的 cloud）。
+// 没配就返回 null，页面退回「让本机的 Claude Code 回答」那条老路。
+function cloudConfig() {
+  const c = settings().cloud;
+  if (!c || typeof c !== 'object') return null;
+  if (!str(c.endpoint) || !str(c.publishableKey)) return null;
+  return {
+    endpoint: c.endpoint.trim(),
+    publishableKey: c.publishableKey.trim(),
+    oauthRelayBaseUrl: str(c.oauthRelayBaseUrl) ? c.oauthRelayBaseUrl.trim() : '',
+    model: str(c.model) ? c.model.trim() : modelName(),
+  };
+}
+const str = (v) => typeof v === 'string' && v.trim();
+// 开题格式（topic-spec.md）：新项目在页面里自己开题时用
+function topicSpec() {
+  try { return fs.readFileSync(path.join(HERE, 'topic-spec.md'), 'utf8'); } catch { return ''; }
+}
+// 本地桥的端口（mcp-server.mjs 也监听它）：页面把问题交给它，它再交给 WorkBuddy 里待命的对话
+function bridgePort() {
+  return Number(process.env.VIBE_LEARNING_BRIDGE_PORT) || 4179;
 }
 // topic.json 的 sources 里写的、确实存在的文件夹（是文件就用它所在的文件夹）
 function sourceDirs(cwd) {
@@ -505,18 +623,42 @@ function runAgent(opts) {
   run.done.then(() => { set.delete(run); if (!set.size && RUNS.get(opts.cwd) === set) RUNS.delete(opts.cwd); });
   return run;
 }
-function startAgent({ prompt, cwd, tools, onDelta = () => {}, onStatus = () => {} }) {
+function startAgent({ prompt, cwd, tools, effort = CLAUDE_EFFORT, onDelta = () => {}, onStatus = () => {} }) {
+  // 优先用 WorkBuddy 自带的 codebuddy 命令行：它用的是平台账号和积分，模型列表跟平台上那套一致。
+  // 找不到它才退回本机 Claude Code（Mac 上是 shell 脚本，Windows 上要落到 claude.exe）。
+  const cb = resolveCodebuddy();
+  const claude = cb ? '' : resolveClaude();
+  if (!cb && !claude) {
+    return {
+      done: Promise.resolve({ error: 'no_cli', message: '找不到能用的模型命令行。', text: '' }),
+      kill: () => {},
+    };
+  }
   const env = { ...process.env };
   for (const k of SESSION_ENV) delete env[k];
+  // 走 codebuddy 时，用 WorkBuddy 登录态里的平台令牌（花平台积分），
+  // 并清掉用户自己的 API key，免得两条通道打架
+  if (cb) {
+    const token = platformToken();
+    if (token) env.CODEBUDDY_AUTH_TOKEN = token;
+    delete env.CODEBUDDY_API_KEY;
+    delete env.ANTHROPIC_API_KEY;
+  }
   const t = CLAUDE_TOOLS[tools];
   const wide = t && settings().readAnywhere === true;
+  const model = modelName();
   const access = !t ? [] : ['--allowedTools', wide ? READ_ANYWHERE + ',' + t[1] : t[1], ...sourceDirs(cwd).flatMap((d) => ['--add-dir', d]), '--permission-mode', 'dontAsk'];
-  const child = spawn('claude', [
-    '-p', '--safe-mode', '--tools', t ? t[0] : '', ...access,
+  const args = [
+    '-p',
+    // codebuddy 没有 --safe-mode 这个开关，传了会直接报错
+    ...(cb ? [] : ['--safe-mode']),
+    '--tools', t ? t[0] : '', ...access,
     '--strict-mcp-config', '--no-session-persistence',
-    '--model', CLAUDE_MODEL, '--effort', CLAUDE_EFFORT, '--system-prompt', SYSTEM + (t && !wide ? NARROW : ''),
+    '--model', model, '--effort', effort, '--system-prompt', SYSTEM + (t && !wide ? NARROW : ''),
     '--output-format', 'stream-json', '--include-partial-messages', '--verbose',
-  ], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+  ];
+  const opts = { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true };
+  const child = cb ? spawn(cb.node, [cb.script, ...args], opts) : spawn(claude, args, opts);
   let text = '';
   let stderr = '';
   let settle;
@@ -541,20 +683,20 @@ function startAgent({ prompt, cwd, tools, onDelta = () => {}, onStatus = () => {
       }
     } else if (o.type === 'result') {
       if (o.is_error || o.subtype !== 'success') finish({ error: errorCode(o.result ?? o.subtype), message: String(o.result ?? o.subtype ?? '').slice(0, 400), text });
-      else finish({ text: typeof o.result === 'string' && o.result ? o.result : text, model: CLAUDE_MODEL });
+      else finish({ text: typeof o.result === 'string' && o.result ? o.result : text, model });
     }
   });
   child.on('close', () => {
     if (over) return;
     if (stderr.trim()) console.error(new Date().toISOString(), 'claude -p：', stderr.trim().slice(-800));
-    finish(text ? { text, model: CLAUDE_MODEL } : { error: errorCode(stderr), message: stderr.trim().slice(-400), text });
+    finish(text ? { text, model } : { error: errorCode(stderr), message: stderr.trim().slice(-400), text });
   });
   return { done, kill: () => { if (!over) { finish({ error: 'cancelled', text }); child.kill('SIGTERM'); } } };
 }
 
 function toolStatus(name, input) {
   const i = input ?? {};
-  const base = (f) => String(f ?? '').split('/').filter(Boolean).pop() ?? '';
+  const base = (f) => String(f ?? '').split(/[\\/]/).filter(Boolean).pop() ?? '';
   const cut = (v) => { const t = String(v ?? ''); return t.length > 40 ? t.slice(0, 40) + '…' : t; };
   if (name === 'Read') return '在读 ' + base(i.file_path);
   if (name === 'Grep') return '在搜「' + cut(i.pattern) + '」';

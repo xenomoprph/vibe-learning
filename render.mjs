@@ -15,7 +15,10 @@ export const embed = (v) => JSON.stringify(v).replace(/</g, '\\u003c').replace(/
 export const escapeHtml = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 
 // 学习页：模板 + 这个项目的 topic.json + 回答格式
-export function renderTopic(dir) {
+// extra.cloud：WorkBuddy 云服务的公开配置（endpoint / publishableKey / model），页面靠它直接调模型
+// extra.topicSpec：开题格式（topic-spec.md），新项目在页面里自己开题时用
+// extra.bridge：本地桥的端口，页面靠它把问题交给 WorkBuddy 待命的那个对话
+export function renderTopic(dir, extra = {}) {
   const topic = readJson(path.join(dir, 'topic.json'));
   if (!topic) return null;
   const spec = fs.readFileSync(path.join(HERE, 'answer-spec.md'), 'utf8');
@@ -23,7 +26,10 @@ export function renderTopic(dir) {
   return '<!DOCTYPE html>\n<html lang="zh-CN">\n' + template
     .replace('__TITLE__', () => escapeHtml(topic.title || 'Vibe Learning'))
     .replace('__TOPIC_JSON__', () => embed(topic))
-    .replace('__SPEC_JSON__', () => embed(spec)) + '\n</html>\n';
+    .replace('__SPEC_JSON__', () => embed(spec))
+    .replace('__TOPIC_SPEC_JSON__', () => embed(extra.topicSpec || ''))
+    .replace('__CLOUD_JSON__', () => embed(extra.cloud || null))
+    .replace('__BRIDGE_JSON__', () => embed(extra.bridge || null)) + '\n</html>\n';
 }
 
 // 页面代码最后改动的时间：模板或回答格式改了，开着的页面就刷新

@@ -3,15 +3,34 @@
 // 会真的问一次、开一次题，花学习者的额度。用临时数据目录另起一个服务来测，见 AGENTS.md。
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import { findBrowser } from './platform.mjs';
 const [base, q, outDir, waitSec = '150'] = process.argv.slice(2);
-const chrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const chrome = findBrowser();
+if (!chrome) {
+  console.error('找不到 Chrome / Edge。装好其中一个，或者用环境变量 CHROME 指定路径。');
+  process.exit(1);
+}
+// 端口随机：免得撞上开着的浏览器，或上一次没关干净的测试进程
+const port = 9000 + Math.floor(Math.random() * 900);
 const prof = fs.mkdtempSync(outDir + '/prof-');
-const p = spawn(chrome, ['--headless=new', '--remote-debugging-port=9333', '--user-data-dir=' + prof, '--window-size=1500,950', 'about:blank'], { stdio: 'ignore' });
+const p = spawn(chrome, ['--headless=new', '--remote-debugging-port=' + port, '--user-data-dir=' + prof, '--window-size=1500,950', '--no-first-run', '--no-default-browser-check', 'about:blank'], { stdio: 'ignore', windowsHide: true });
+p.on('error', (e) => { console.error('浏览器启动失败：', e.message); process.exit(1); });
+const clean = () => { try { p.kill(); } catch { /* 已经退出 */ } try { fs.rmSync(prof, { recursive: true, force: true }); } catch { /* 还被占着 */ } };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let tabs;
-for (let i = 0; i < 50; i++) { try { tabs = await (await fetch('http://127.0.0.1:9333/json')).json(); if (tabs.length) break; } catch {} await sleep(200); }
-const ws = new WebSocket(tabs.find((t) => t.type === 'page').webSocketDebuggerUrl);
-await new Promise((r) => ws.addEventListener('open', r));
+for (let i = 0; i < 100 && !tabs; i++) {
+  try { const t = await (await fetch(`http://127.0.0.1:${port}/json`)).json(); if (t.length) tabs = t; } catch { /* 还没起来 */ }
+  if (!tabs) await sleep(200);
+}
+const page = tabs?.find((t) => t.type === 'page');
+if (!page) { console.error('连不上浏览器调试端口', port, '——浏览器可能没起来。'); clean(); process.exit(1); }
+const ws = new WebSocket(page.webSocketDebuggerUrl);
+const opened = await new Promise((r) => {
+  ws.addEventListener('open', () => r(true));
+  ws.addEventListener('error', () => r(false));
+  setTimeout(() => r(false), 10000);
+});
+if (!opened) { console.error('调试连接没建立起来。'); clean(); process.exit(1); }
 let id = 0; const pend = new Map();
 ws.addEventListener('message', (m) => { const o = JSON.parse(m.data); if (o.id && pend.has(o.id)) { pend.get(o.id)(o.result); pend.delete(o.id); } });
 const send = (method, params = {}) => new Promise((r) => { const i = ++id; pend.set(i, r); ws.send(JSON.stringify({ id: i, method, params })); });
@@ -21,6 +40,7 @@ await send('Page.enable'); await send('Runtime.enable');
 await send('Page.navigate', { url: base + '/' });
 await sleep(1500);
 await shot('e2e-1-home');
+console.log('首页已打开');
 await ev(`(()=>{const t=document.getElementById('q');t.value=${JSON.stringify(q)};t.dispatchEvent(new Event('input'));document.getElementById('go').click();return 1})()`);
 await sleep(6000);
 console.log('url after start:', await ev('location.href'));
@@ -28,7 +48,7 @@ await shot('e2e-2-answering');
 const t0 = Date.now();
 for (;;) {
   await sleep(3000);
-  const st = await ev(`JSON.stringify({pending:!!document.getElementById('pending'),qa:document.querySelectorAll('#main .qa').length,status:document.getElementById('ask-status').textContent,title:document.title})`);
+  const st = await ev(`JSON.stringify({pending:!!document.getElementById('pending'),qa:document.querySelectorAll('#main .qa').length,status:document.getElementById('ask-status')?.textContent,title:document.title})`);
   const o = JSON.parse(st || '{}');
   if (!o.pending && o.qa > 0) { console.log('answered in', Math.round((Date.now() - t0) / 1000), 's', st); break; }
   if (Date.now() - t0 > Number(waitSec) * 1000) { console.log('timeout', st); break; }
@@ -36,4 +56,4 @@ for (;;) {
 await sleep(4000);
 await shot('e2e-3-done');
 console.log('final:', await ev(`JSON.stringify({title:document.title,crumb:document.getElementById('crumbs').textContent,figs:document.querySelectorAll('#main .view-fig').length,starters:document.querySelectorAll('.fq').length})`));
-ws.close(); p.kill(); fs.rmSync(prof, { recursive: true, force: true });
+ws.close(); clean();
